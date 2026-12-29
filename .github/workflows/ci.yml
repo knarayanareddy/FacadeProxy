@@ -79,7 +79,7 @@ jobs:
       - run: npm --prefix extension run build
       - run: cargo build --manifest-path proxy/Cargo.toml --release
       - run: npx --prefix extension playwright install --with-deps chromium
-      - run: FACADEPROXY_PROXY_BIN=../proxy/target/release/facadeproxy npm --prefix extension run test:e2e
+      - run: xvfb-run -a env FACADEPROXY_PROXY_BIN=../proxy/target/release/facadeproxy npm --prefix extension run test:e2e
 
   supply-chain:
     name: Supply-chain audit and SBOM
