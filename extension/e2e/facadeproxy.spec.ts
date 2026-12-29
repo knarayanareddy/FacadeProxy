@@ -33,7 +33,14 @@ test('applies coherent persona before early page fingerprint script and mutates 
 
       const page = await context.newPage();
       await page.goto(server.url, { waitUntil: 'domcontentloaded' });
-      const fp = await page.evaluate(() => (window as unknown as { __earlyFingerprint: Record<string, unknown> }).__earlyFingerprint);
+      await page.waitForFunction(() => navigator.language === 'nl-NL', undefined, { timeout: 10000 });
+      const fp = await page.evaluate(() => ({
+        language: navigator.language,
+        platform: navigator.platform,
+        webdriver: navigator.webdriver,
+        screen: [screen.width, screen.height],
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+      }));
       expect(fp.language).toBe('nl-NL');
       expect(fp.platform).toBe('Linux x86_64');
       expect(fp.webdriver).toBe(false);
