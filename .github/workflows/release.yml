@@ -16,43 +16,51 @@ permissions:
   id-token: write
   attestations: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unsigned-reproducible-artifacts:
     name: Build unsigned reproducible artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: extension/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: proxy
       - run: scripts/reproducible-build.sh
       - run: scripts/generate-sbom.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-reproducible-artifacts
           path: |
             release/repro/*
             release/sbom/*
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
           subject-path: 'release/repro/*.zip'
 
   linux-sign:
     name: Linux detached GPG signatures
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: unsigned-reproducible-artifacts
     if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: unsigned-reproducible-artifacts
           path: release
@@ -65,7 +73,7 @@ jobs:
           for file in release/repro/*.zip; do
             gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --armor --detach-sign "$file"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-signatures
           path: 'release/repro/*.asc'
@@ -73,10 +81,11 @@ jobs:
   macos-sign-notarize:
     name: macOS sign/notarize placeholder
     runs-on: macos-latest
+    timeout-minutes: 20
     needs: unsigned-reproducible-artifacts
     if: ${{ secrets.APPLE_ID != '' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: unsigned-reproducible-artifacts
           path: release
@@ -89,10 +98,11 @@ jobs:
   windows-sign:
     name: Windows Authenticode placeholder
     runs-on: windows-latest
+    timeout-minutes: 20
     needs: unsigned-reproducible-artifacts
     if: ${{ secrets.WINDOWS_SIGNING_CERT_PFX != '' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: unsigned-reproducible-artifacts
           path: release
@@ -106,13 +116,14 @@ jobs:
   github-release:
     name: Publish GitHub Release draft
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: unsigned-reproducible-artifacts
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: unsigned-reproducible-artifacts
           path: release
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: true
           prerelease: true

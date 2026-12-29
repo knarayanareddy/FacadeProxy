@@ -11,7 +11,7 @@ use hyper::{Body, Client, Request, Response, Server};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -20,6 +20,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
+
+const MAX_CONTROL_BODY_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -197,6 +199,13 @@ async fn handle_personas_sync(req: Request<Body>, state: AppState) -> Response<B
             cors_origin.as_deref(),
         );
     }
+    if control_body_too_large(req.headers()) {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &ErrorResponse::new("body_too_large", "Control request body exceeds 512 KiB"),
+            cors_origin.as_deref(),
+        );
+    }
     let Some(path) = state.personas_path.clone() else {
         return json_response(
             StatusCode::PRECONDITION_FAILED,
@@ -280,6 +289,14 @@ async fn handle_persona_post(req: Request<Body>, state: AppState) -> Response<Bo
         return json_response(
             StatusCode::UNAUTHORIZED,
             &ErrorResponse::new("unauthorized", "Missing or invalid X-FacadeProxy-Token"),
+            cors_origin.as_deref(),
+        );
+    }
+
+    if control_body_too_large(req.headers()) {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &ErrorResponse::new("body_too_large", "Control request body exceeds 512 KiB"),
             cors_origin.as_deref(),
         );
     }
@@ -545,20 +562,40 @@ fn origin_allowed(headers: &hyper::HeaderMap) -> bool {
 
 fn allowed_cors_origin(headers: &hyper::HeaderMap) -> Option<String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok())?;
-    let lower = origin.to_ascii_lowercase();
-    let allowed = lower.starts_with("chrome-extension://")
-        || lower.starts_with("moz-extension://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]");
-    if allowed {
-        Some(origin.to_string())
-    } else {
-        None
+    let parsed = url::Url::parse(origin).ok()?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
     }
+
+    let host = parsed.host()?;
+    let allowed = match parsed.scheme() {
+        "chrome-extension" | "moz-extension" => {
+            (parsed.path().is_empty() || parsed.path() == "/")
+                && parsed.port().is_none()
+                && matches!(host, url::Host::Domain(domain) if !domain.is_empty()
+                    && domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        }
+        "http" | "https" if parsed.path() == "/" => match host {
+            url::Host::Ipv4(v4) => v4 == Ipv4Addr::LOCALHOST,
+            url::Host::Ipv6(v6) => v6.is_loopback(),
+            url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        },
+        _ => false,
+    };
+    allowed.then(|| origin.to_string())
+}
+
+fn control_body_too_large(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|length| length > MAX_CONTROL_BODY_BYTES as u64)
+        .unwrap_or(false)
 }
 
 fn auth_required(state: &AppState) -> bool {
@@ -742,12 +779,40 @@ mod tests {
     fn origin_validation_allows_extension_and_localhost() {
         let mut headers = HeaderMap::new();
         assert!(origin_allowed(&headers));
-        headers.insert("origin", HeaderValue::from_static("chrome-extension://abc"));
+        headers.insert("origin", HeaderValue::from_static("chrome-extension://abcdefghijklmnop"));
         assert!(origin_allowed(&headers));
         headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:3000"));
         assert!(origin_allowed(&headers));
+        headers.insert("origin", HeaderValue::from_static("https://[::1]:8443"));
+        assert!(origin_allowed(&headers));
         headers.insert("origin", HeaderValue::from_static("https://evil.example"));
         assert!(!origin_allowed(&headers));
+    }
+
+    #[test]
+    fn control_body_limit_checks_content_length() {
+        let mut headers = HeaderMap::new();
+        assert!(!control_body_too_large(&headers));
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        assert!(!control_body_too_large(&headers));
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("9999999"));
+        assert!(control_body_too_large(&headers));
+    }
+
+    #[test]
+    fn origin_validation_rejects_prefix_lookalikes() {
+        let mut headers = HeaderMap::new();
+        for hostile in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "https://localhost.evil.example:443",
+            "http://localhost@evil.example",
+            "chrome-extension://abc.evil.example",
+            "null",
+        ] {
+            headers.insert("origin", HeaderValue::from_static(hostile));
+            assert!(!origin_allowed(&headers), "origin should be rejected: {hostile}");
+        }
     }
 
     #[test]

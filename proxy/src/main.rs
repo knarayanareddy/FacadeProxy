@@ -84,8 +84,14 @@ async fn main() -> anyhow::Result<()> {
         config.persona_defaults.coherence_strict,
     )?;
 
-    if config.proxy.auth_token.as_deref().unwrap_or("").is_empty() {
-        warn!("/persona control API authentication is disabled; this is acceptable for local development only");
+    match config.proxy.auth_token.as_deref().filter(|token| !token.is_empty()) {
+        Some(token) if token.len() < 32 => {
+            warn!("FACADEPROXY_AUTH_TOKEN is shorter than 32 bytes; use a high-entropy random token");
+        }
+        Some(_) => {}
+        None => {
+            warn!("/persona control API authentication is disabled; this is acceptable for local development only");
+        }
     }
 
     let addr = config.socket_addr()?;

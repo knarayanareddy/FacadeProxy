@@ -58,7 +58,8 @@ Browser extension MV3
 Rust localhost proxy
 ├── binds only to 127.0.0.1 / loopback
 ├── /health, /metrics, /persona, /persona/current, /personas
-├── token-protected mutation APIs
+├── token-protected mutation APIs (512 KiB body cap; weak-token warning)
+├── exact origin validation for extension/loopback CORS
 ├── plaintext HTTP header mutation
 ├── CONNECT tunneling without TLS interception
 ├── persona TOML mirroring
