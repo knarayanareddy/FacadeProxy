@@ -84,9 +84,16 @@ async fn main() -> anyhow::Result<()> {
         config.persona_defaults.coherence_strict,
     )?;
 
-    match config.proxy.auth_token.as_deref().filter(|token| !token.is_empty()) {
+    match config
+        .proxy
+        .auth_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    {
         Some(token) if token.len() < 32 => {
-            warn!("FACADEPROXY_AUTH_TOKEN is shorter than 32 bytes; use a high-entropy random token");
+            warn!(
+                "FACADEPROXY_AUTH_TOKEN is shorter than 32 bytes; use a high-entropy random token"
+            );
         }
         Some(_) => {}
         None => {

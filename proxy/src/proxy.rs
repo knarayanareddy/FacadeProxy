@@ -3,11 +3,16 @@ use crate::headers::mutate_request_headers;
 use crate::metrics::ProxyMetrics;
 use crate::persona::{save_personas, validate_persona, Persona, ValidationResult};
 use crate::VERSION;
+use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
-use http::{Method, StatusCode, Uri};
-use hyper::client::HttpConnector;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Client, Request, Response, Server};
+use http::{HeaderMap, Method, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -26,7 +31,7 @@ const MAX_CONTROL_BODY_BYTES: usize = 512 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
-    client: Client<HttpConnector, Body>,
+    client: Client<HttpConnector, Full<Bytes>>,
     active_persona: Arc<RwLock<Option<Persona>>>,
     pub metrics: Arc<ProxyMetrics>,
     semaphore: Arc<Semaphore>,
@@ -42,7 +47,7 @@ impl AppState {
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
-        let client = Client::builder().build(connector);
+        let client = Client::builder(TokioExecutor::new()).build(connector);
         let max_connections = config.proxy.max_connections.max(1);
         Self {
             config,
@@ -67,21 +72,31 @@ impl AppState {
 pub async fn run(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     info!(%addr, "starting FacadeProxy");
 
-    let make_service = make_service_fn(move |_conn| {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
         let state = state.clone();
-        async move {
-            Ok::<_, Infallible>(service_fn(move |req| {
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |req| {
                 let state = state.clone();
                 async move { handle_request(req, state).await }
-            }))
-        }
-    });
-
-    Server::try_bind(&addr)?.serve(make_service).await?;
-    Ok(())
+            });
+            if let Err(err) = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .with_upgrades()
+                .await
+            {
+                debug!(error = %err, "connection ended with error");
+            }
+        });
+    }
 }
 
-async fn handle_request(req: Request<Body>, state: AppState) -> Result<Response<Body>, Infallible> {
+async fn handle_request(
+    req: Request<Incoming>,
+    state: AppState,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = match route_request(req, state).await {
         Ok(response) => response,
         Err(err) => {
@@ -93,7 +108,10 @@ async fn handle_request(req: Request<Body>, state: AppState) -> Result<Response<
     Ok(response)
 }
 
-async fn route_request(req: Request<Body>, state: AppState) -> anyhow::Result<Response<Body>> {
+async fn route_request(
+    req: Request<Incoming>,
+    state: AppState,
+) -> anyhow::Result<Response<Full<Bytes>>> {
     if is_control_path(req.uri(), "/health") && req.method() == Method::GET {
         return Ok(handle_health(req, state).await);
     }
@@ -144,7 +162,7 @@ fn is_control_path(uri: &Uri, path: &str) -> bool {
         }
 }
 
-async fn handle_health(req: Request<Body>, state: AppState) -> Response<Body> {
+async fn handle_health(req: Request<Incoming>, state: AppState) -> Response<Full<Bytes>> {
     let cors_origin = allowed_cors_origin(req.headers());
     state
         .metrics
@@ -160,14 +178,14 @@ async fn handle_health(req: Request<Body>, state: AppState) -> Response<Body> {
     json_response(StatusCode::OK, &body, cors_origin.as_deref())
 }
 
-async fn handle_metrics(req: Request<Body>, state: AppState) -> Response<Body> {
+async fn handle_metrics(req: Request<Incoming>, state: AppState) -> Response<Full<Bytes>> {
     let cors_origin = allowed_cors_origin(req.headers());
     let active = state.active_persona_id().await;
     let snapshot = state.metrics.snapshot(active);
     json_response(StatusCode::OK, &snapshot, cors_origin.as_deref())
 }
 
-async fn handle_persona_current(state: AppState) -> Response<Body> {
+async fn handle_persona_current(state: AppState) -> Response<Full<Bytes>> {
     // This read-only endpoint is intentionally CORS-readable so the MAIN-world
     // bootstrap can synchronously verify proxy/persona coherence before page
     // scripts run. It returns only the active fake persona, never user history
@@ -183,7 +201,7 @@ async fn handle_persona_current(state: AppState) -> Response<Body> {
     )
 }
 
-async fn handle_personas_sync(req: Request<Body>, state: AppState) -> Response<Body> {
+async fn handle_personas_sync(req: Request<Incoming>, state: AppState) -> Response<Full<Bytes>> {
     let cors_origin = allowed_cors_origin(req.headers());
     if !origin_allowed(req.headers()) {
         return json_response(
@@ -216,7 +234,7 @@ async fn handle_personas_sync(req: Request<Body>, state: AppState) -> Response<B
             cors_origin.as_deref(),
         );
     };
-    let body_bytes = match hyper::body::to_bytes(req.into_body()).await {
+    let body_bytes = match req.into_body().collect().await.map(|body| body.to_bytes()) {
         Ok(bytes) => bytes,
         Err(err) => {
             return json_response(
@@ -275,7 +293,7 @@ async fn handle_personas_sync(req: Request<Body>, state: AppState) -> Response<B
     )
 }
 
-async fn handle_persona_post(req: Request<Body>, state: AppState) -> Response<Body> {
+async fn handle_persona_post(req: Request<Incoming>, state: AppState) -> Response<Full<Bytes>> {
     let cors_origin = allowed_cors_origin(req.headers());
     if !origin_allowed(req.headers()) {
         return json_response(
@@ -301,7 +319,7 @@ async fn handle_persona_post(req: Request<Body>, state: AppState) -> Response<Bo
         );
     }
 
-    let body_bytes = match hyper::body::to_bytes(req.into_body()).await {
+    let body_bytes = match req.into_body().collect().await.map(|body| body.to_bytes()) {
         Ok(bytes) => bytes,
         Err(err) => {
             return json_response(
@@ -361,7 +379,7 @@ async fn handle_persona_post(req: Request<Body>, state: AppState) -> Response<Bo
     )
 }
 
-async fn handle_persona_delete(req: Request<Body>, state: AppState) -> Response<Body> {
+async fn handle_persona_delete(req: Request<Incoming>, state: AppState) -> Response<Full<Bytes>> {
     let cors_origin = allowed_cors_origin(req.headers());
     if !origin_allowed(req.headers()) {
         return json_response(
@@ -388,7 +406,10 @@ async fn handle_persona_delete(req: Request<Body>, state: AppState) -> Response<
     )
 }
 
-async fn handle_connect(req: Request<Body>, state: AppState) -> anyhow::Result<Response<Body>> {
+async fn handle_connect(
+    req: Request<Incoming>,
+    state: AppState,
+) -> anyhow::Result<Response<Full<Bytes>>> {
     let authority =
         connect_authority(req.uri()).ok_or_else(|| anyhow::anyhow!("CONNECT missing authority"))?;
     state.metrics.record_request("CONNECT", &authority, false);
@@ -434,24 +455,25 @@ async fn handle_connect(req: Request<Body>, state: AppState) -> anyhow::Result<R
 
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .body(Body::empty())
+        .body(Full::new(Bytes::new()))
         .expect("valid CONNECT response"))
 }
 
 async fn tunnel(
-    req: Request<Body>,
+    req: Request<Incoming>,
     mut server: TcpStream,
     _permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
-    let mut upgraded = hyper::upgrade::on(req).await?;
+    let upgraded = hyper::upgrade::on(req).await?;
+    let mut upgraded = TokioIo::new(upgraded);
     let _ = tokio::io::copy_bidirectional(&mut upgraded, &mut server).await?;
     Ok(())
 }
 
 async fn forward_http_request(
-    req: Request<Body>,
+    req: Request<Incoming>,
     state: AppState,
-) -> anyhow::Result<Response<Body>> {
+) -> anyhow::Result<Response<Full<Bytes>>> {
     let _permit = match state.semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -467,6 +489,7 @@ async fn forward_http_request(
     let target_uri = absolute_target_uri(req.uri(), req.headers())?;
 
     let (mut parts, body) = req.into_parts();
+    let request_body = body.collect().await.map(|body| body.to_bytes())?;
     parts.uri = target_uri;
     strip_hop_by_hop_headers(&mut parts.headers);
 
@@ -482,14 +505,18 @@ async fn forward_http_request(
         }
     }
 
-    let out_req = Request::from_parts(parts, body);
+    let out_req = Request::from_parts(parts, Full::new(request_body));
     state
         .metrics
         .record_request(method.as_str(), &authority_for_metrics, mutated);
 
     let request_timeout = Duration::from_millis(state.config.proxy.request_timeout_ms);
     match timeout(request_timeout, state.client.request(out_req)).await {
-        Ok(Ok(response)) => Ok(response),
+        Ok(Ok(response)) => {
+            let (parts, body) = response.into_parts();
+            let response_body = body.collect().await.map(|body| body.to_bytes())?;
+            Ok(Response::from_parts(parts, Full::new(response_body)))
+        }
         Ok(Err(err)) => Err(err.into()),
         Err(_) => {
             state
@@ -504,7 +531,7 @@ async fn forward_http_request(
     }
 }
 
-fn absolute_target_uri(uri: &Uri, headers: &hyper::HeaderMap) -> anyhow::Result<Uri> {
+fn absolute_target_uri(uri: &Uri, headers: &HeaderMap) -> anyhow::Result<Uri> {
     if uri.scheme().is_some() && uri.authority().is_some() {
         return Ok(uri.clone());
     }
@@ -518,7 +545,7 @@ fn absolute_target_uri(uri: &Uri, headers: &hyper::HeaderMap) -> anyhow::Result<
     Ok(candidate.parse()?)
 }
 
-fn authority_for_metrics(req: &Request<Body>) -> String {
+fn authority_for_metrics(req: &Request<Incoming>) -> String {
     if let Some(authority) = req.uri().authority() {
         return authority.to_string();
     }
@@ -538,7 +565,7 @@ fn connect_authority(uri: &Uri) -> Option<String> {
     }
 }
 
-fn strip_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     static HOP_HEADERS: &[&str] = &[
         "connection",
         "keep-alive",
@@ -556,11 +583,11 @@ fn strip_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
     }
 }
 
-fn origin_allowed(headers: &hyper::HeaderMap) -> bool {
+fn origin_allowed(headers: &HeaderMap) -> bool {
     allowed_cors_origin(headers).is_some() || headers.get("origin").is_none()
 }
 
-fn allowed_cors_origin(headers: &hyper::HeaderMap) -> Option<String> {
+fn allowed_cors_origin(headers: &HeaderMap) -> Option<String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok())?;
     let parsed = url::Url::parse(origin).ok()?;
     if parsed.query().is_some()
@@ -589,7 +616,7 @@ fn allowed_cors_origin(headers: &hyper::HeaderMap) -> Option<String> {
     allowed.then(|| origin.to_string())
 }
 
-fn control_body_too_large(headers: &hyper::HeaderMap) -> bool {
+fn control_body_too_large(headers: &HeaderMap) -> bool {
     headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -608,7 +635,7 @@ fn auth_required(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-fn control_auth_allowed(headers: &hyper::HeaderMap, state: &AppState) -> bool {
+fn control_auth_allowed(headers: &HeaderMap, state: &AppState) -> bool {
     let Some(expected) = state
         .config
         .proxy
@@ -642,7 +669,7 @@ fn json_response<T: Serialize>(
     status: StatusCode,
     value: &T,
     cors_origin: Option<&str>,
-) -> Response<Body> {
+) -> Response<Full<Bytes>> {
     let body = match serde_json::to_vec_pretty(value) {
         Ok(body) => body,
         Err(err) => format!(
@@ -655,17 +682,17 @@ fn json_response<T: Serialize>(
     let mut response = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(Body::from(body))
+        .body(Full::new(Bytes::from(body)))
         .expect("valid JSON response");
     add_control_headers(response.headers_mut(), cors_origin);
     response
 }
 
-fn text_response(status: StatusCode, text: &str) -> Response<Body> {
+fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
     let mut response = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(text.to_string()))
+        .body(Full::new(Bytes::from(text.to_string())))
         .expect("valid text response");
     response.headers_mut().insert(
         HeaderName::from_static("cache-control"),
@@ -674,20 +701,20 @@ fn text_response(status: StatusCode, text: &str) -> Response<Body> {
     response
 }
 
-fn cors_preflight_response(headers: &hyper::HeaderMap) -> Response<Body> {
+fn cors_preflight_response(headers: &HeaderMap) -> Response<Full<Bytes>> {
     if !origin_allowed(headers) {
         return text_response(StatusCode::FORBIDDEN, "Origin is not allowed");
     }
     let cors_origin = allowed_cors_origin(headers);
     let mut response = Response::builder()
         .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
+        .body(Full::new(Bytes::new()))
         .expect("valid preflight response");
     add_control_headers(response.headers_mut(), cors_origin.as_deref());
     response
 }
 
-fn add_control_headers(headers: &mut hyper::HeaderMap, cors_origin: Option<&str>) {
+fn add_control_headers(headers: &mut HeaderMap, cors_origin: Option<&str>) {
     if let Some(origin) = cors_origin.and_then(|origin| HeaderValue::from_str(origin).ok()) {
         headers.insert(
             HeaderName::from_static("access-control-allow-origin"),
@@ -779,7 +806,10 @@ mod tests {
     fn origin_validation_allows_extension_and_localhost() {
         let mut headers = HeaderMap::new();
         assert!(origin_allowed(&headers));
-        headers.insert("origin", HeaderValue::from_static("chrome-extension://abcdefghijklmnop"));
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("chrome-extension://abcdefghijklmnop"),
+        );
         assert!(origin_allowed(&headers));
         headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:3000"));
         assert!(origin_allowed(&headers));
@@ -793,9 +823,15 @@ mod tests {
     fn control_body_limit_checks_content_length() {
         let mut headers = HeaderMap::new();
         assert!(!control_body_too_large(&headers));
-        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("1024"),
+        );
         assert!(!control_body_too_large(&headers));
-        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("9999999"));
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("9999999"),
+        );
         assert!(control_body_too_large(&headers));
     }
 
@@ -811,7 +847,10 @@ mod tests {
             "null",
         ] {
             headers.insert("origin", HeaderValue::from_static(hostile));
-            assert!(!origin_allowed(&headers), "origin should be rejected: {hostile}");
+            assert!(
+                !origin_allowed(&headers),
+                "origin should be rejected: {hostile}"
+            );
         }
     }
 
