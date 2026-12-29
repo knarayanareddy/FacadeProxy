@@ -18,7 +18,7 @@ path = "src/main.rs"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 http = "0.2"
-hyper = { version = "0.14", features = ["full"] }
+hyper = { version = "1.13", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.37", features = ["full"] }
