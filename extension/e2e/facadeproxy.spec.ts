@@ -22,9 +22,13 @@ test('applies coherent persona before early page fingerprint script and mutates 
     });
     try {
       const worker = await waitForServiceWorker(context);
-      const activation = await worker.evaluate(async () => {
+      const extensionId = new URL(worker.url()).host;
+      const popup = await context.newPage();
+      await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+      const activation = await popup.evaluate(async () => {
         return chrome.runtime.sendMessage({ type: 'FACADEPROXY_SET_PERSONA', personaId: 'nl_chrome_linux' });
       });
+      await popup.close();
       expect(activation.ok, JSON.stringify(activation)).toBe(true);
 
       const page = await context.newPage();
